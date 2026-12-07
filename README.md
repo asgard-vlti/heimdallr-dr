@@ -229,3 +229,17 @@ The 20 package tests and three example-unwrapping tests pass, covering centre
 recovery, phases/signs, periodic boundaries, noise scaling, wrap projection,
 invalid/disconnected data, FITS layouts/time selection/batch agreement, native
 Welch runs, continuous plotting-only unwrapping, and interpolation of invalid PD.
+
+### BALDR tip/tilt and higher-order telemetry
+
+Copy the beam's performance log and its matching `btt_modes_beam*.fits` file into the same directory. To select fresh reconstructions and inspect the actuator pattern for mode 0, use
+
+```python
+from heimdallrdr.TelemBundler import load_ttmet, load_ttmet_modes
+
+samples = load_ttmet(log_path)  # Optional bounds: start_time and end_time (UTC)
+focus = samples.loc[samples["ho_est_valid"], ["time", "ho_est_0", "ho_cmd_0"]]
+focus_map = load_ttmet_modes(log_path)[0]  # 12 × 12 actuator grid
+```
+
+The estimate is the reconstructed residual before controller gain and leak. The command is the last coefficient written to the high-order DM channel. The lower-order focus modulation uses a separate channel. Historical logs load with their original five columns. Only loading the actuator maps requires the FITS file.
