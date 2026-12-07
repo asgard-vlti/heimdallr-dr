@@ -267,6 +267,45 @@ class FitsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'FPS'):
             index_fits([p],timestamp='completed')
 
+    def test_completed_frame_evaluator_finds_next_days_save(self):
+        from datetime import datetime
+
+        frames = onp.arange(20).reshape(20, 1, 1)
+        self.write('baldr1_T00_00_01.000.fits', frames)
+        _, times, peaks = DataBundler(self.root.parent).apply_fn_to_frames(
+            'baldr1', datetime(2026, 4, 2, 23, 59, 59, 250000),
+            datetime(2026, 4, 2, 23, 59, 59, 600000), onp.max,
+            timestamp='completed', batch_size=2,
+        )
+        expected = onp.datetime64('2026-04-02T23:59:59') + onp.array(
+            [300, 400, 500], dtype='timedelta64[ms]'
+        )
+        onp.testing.assert_array_equal(times, expected)
+        onp.testing.assert_array_equal(peaks, [1003, 1004, 1005])
+
+    def test_vectorized_evaluator_preserves_frame_axis_across_batches(self):
+        from datetime import datetime
+
+        frames = onp.arange(20).reshape(5, 2, 2)
+        self.write('baldr1_T01_00_00.500.fits', frames)
+        self.write('baldr1_T01_00_01.000.fits', frames + 20)
+        loader = DataBundler(self.root)
+        args = ('baldr1', datetime(2026, 4, 3, 1), datetime(2026, 4, 3, 1, 0, 1))
+        options = dict(timestamp='completed', batch_size=3)
+        sizes = []
+
+        def batch_peaks(batch):
+            sizes.append(len(batch))
+            return batch.max(axis=2)
+
+        reference = loader.apply_fn_to_frames(*args, lambda frame: frame.max(axis=1), **options)
+        result = loader.apply_fn_to_frames(*args, batch_peaks, vectorized=True, **options)
+        self.assertEqual(sizes, [3, 2, 3, 2])
+        for actual, expected in zip(result, reference):
+            onp.testing.assert_array_equal(actual, expected)
+        with self.assertRaisesRegex(ValueError, 'one result per frame'):
+            loader.apply_fn_to_frames(*args, onp.max, vectorized=True, **options)
+
     def test_primary_compressed_extraction_and_batch_agreement(self):
         frames=fringe_frames(60)
         a=self.write('hei_k1_T01_00_06.000.fits',frames)

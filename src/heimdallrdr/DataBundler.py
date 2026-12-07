@@ -3,6 +3,7 @@ import pathlib
 import datetime
 import warnings
 import bisect
+from dataclasses import replace
 import tqdm.auto as tqdm
 from ._fits import inspect_cube, read_cube_batches
 
@@ -169,7 +170,7 @@ class DataBundler:
             return pth.parent
         return pth
 
-    def _iter_candidate_files(self, crop, start_time, end_time):
+    def _iter_candidate_files(self, crop, start_time, end_time, *, timestamp="start"):
         """Yield candidate files likely to overlap the requested range.
 
         Parameters
@@ -189,14 +190,16 @@ class DataBundler:
         Notes
         -----
         This narrows work by only yielding files whose starts are inside the
-        requested interval plus one predecessor file per day.
+        requested interval plus one predecessor file per day. For completion
+        timestamps, include the next save and search across midnight.
         """
         root = self._resolve_root()
         pth = self.base_path
         start_time = self._coerce_utc_naive(start_time)
         end_time = self._coerce_utc_naive(end_time)
 
-        relevant_dirs = list(self._iter_relevant_date_dirs(root, start_time, end_time))
+        last_day = end_time + datetime.timedelta(days=1) if timestamp == "completed" else end_time
+        relevant_dirs = list(self._iter_relevant_date_dirs(root, start_time, last_day))
         if not relevant_dirs and pth.is_dir():
             relevant_dirs = [(start_time.date(), pth)]
 
@@ -221,6 +224,11 @@ class DataBundler:
             left = max(0, bisect.bisect_left(file_times, start_time) - 1)
             right = bisect.bisect_right(file_times, end_time)
 
+            if timestamp == "completed":
+                # The next completion may contain the final requested frames.
+                left = bisect.bisect_right(file_times, start_time)
+                right += 1
+
             for file_time, file in file_entries[left:right]:
                 yield file_time, file
 
@@ -231,14 +239,13 @@ class DataBundler:
         dt_us = np.rint((frame_idx / fps) * 1e6).astype(np.int64)
         return start_us + dt_us.astype("timedelta64[us]")
 
-    def _build_overlap_plan(self, crop, start_time, end_time):
+    def _build_overlap_plan(self, crop, start_time, end_time, *, timestamp="start"):
         """Build an overlap plan shared by loading and reduction methods.
 
         Returns
         -------
         overlap_plan : list[tuple]
-            Entries ``(file_time, file, start_idx, end_idx, fps)`` sorted by
-            ``file_time``.
+            Selected cubes sorted by their first frame time.
         settings_by_file : list[tuple[datetime.datetime, dict]]
             Camera settings for files that contribute overlap, keyed by cube
             start time.
@@ -249,31 +256,34 @@ class DataBundler:
         start_time = self._coerce_utc_naive(start_time)
         end_time = self._coerce_utc_naive(end_time)
 
-        for file_time, file in self._iter_candidate_files(crop, start_time, end_time):
+        if timestamp not in ("start", "completed"):
+            raise ValueError("timestamp must be 'start' or 'completed'")
+        for file_time, file in self._iter_candidate_files(
+            crop, start_time, end_time, timestamp=timestamp
+        ):
             try:
-                cube = inspect_cube(file, filename_time=file_time)
+                cube = inspect_cube(file, filename_time=file_time, timestamp=timestamp,
+                                    start=start_time, end=end_time)
                 settings = self._extract_camera_settings(cube.header)
-                overlap = self._cube_overlap_slice(
-                    cube_start=file_time, n_frames=cube.shape[0], fps=cube.fps,
-                    start_time=start_time, end_time=end_time,
-                )
-                if overlap is None:
-                    continue
-                start_idx, end_idx = overlap
+                if timestamp == "completed":
+                    if cube.first >= cube.stop:
+                        continue
+                    file_time = cube.cube_start.astype("datetime64[us]").item()
+                else:
+                    overlap = self._cube_overlap_slice(
+                        cube_start=file_time, n_frames=cube.shape[0], fps=cube.fps,
+                        start_time=start_time, end_time=end_time,
+                    )
+                    if overlap is None:
+                        continue
+                    cube = replace(cube, first=overlap[0], stop=overlap[1])
                 settings_by_file.append((file_time, settings))
-                overlap_plan.append((file_time, file, start_idx, end_idx, cube.fps))
+                overlap_plan.append(cube)
             except Exception as e:
                 print(f"Error loading {file}: {e}")
 
-        overlap_plan.sort(key=lambda x: x[0])
+        overlap_plan.sort(key=lambda cube: cube.cube_start)
         return overlap_plan, settings_by_file
-
-    def _planned_cube(self, file_time, file, start_idx, end_idx):
-        """Use shared lazy cube reading with the legacy overlap plan."""
-        from dataclasses import replace
-
-        cube = inspect_cube(file, filename_time=file_time)
-        return replace(cube, first=start_idx, stop=end_idx)
 
     def load_between(
         self, crop: str, start_time: datetime.datetime, end_time: datetime.datetime
@@ -308,21 +318,21 @@ class DataBundler:
         selected = []
         times_used = []
 
-        for file_time, file, start_idx, end_idx, fps in tqdm.tqdm(
+        for cube in tqdm.tqdm(
             overlap_plan, desc="Loading frames"
         ):
             try:
-                cube = self._planned_cube(file_time, file, start_idx, end_idx)
+                file_time = cube.cube_start.astype("datetime64[us]").item()
                 frame_slice = np.concatenate([
                     frames for _, frames in read_cube_batches(cube)
                 ])
                 frame_times_slice = self._frame_times_for_slice(
-                    file_time, start_idx, end_idx, fps
+                    file_time, cube.first, cube.stop, cube.fps
                 )
                 times_used.append(file_time)
                 selected.append((file_time, frame_slice, frame_times_slice))
             except Exception as e:
-                print(f"Error loading {file}: {e}")
+                print(f"Error loading {cube.path}: {e}")
 
         if not selected:
             raise ValueError("No frames found in requested range.")
@@ -336,9 +346,17 @@ class DataBundler:
         return times_used, frame_times, frames
 
     def apply_fn_to_frames(
-        self, crop: str, start_time: datetime.datetime, end_time: datetime.datetime, fn
+        self, crop: str, start_time: datetime.datetime, end_time: datetime.datetime, fn,
+        *, timestamp="start", batch_size=256, vectorized=False,
     ):
         """Apply a per-frame function over a time range without storing full frames.
+
+        Set timestamp='completed' for filenames marking the end of a cube.
+        In that mode frame times select [start_time, end_time). batch_size limits
+        the number of frames loaded together for evaluation. With vectorized=True,
+        fn receives an array of shape (n, ny, nx) and must return an array of
+        shape (n, ...), with one result per input frame in the same order.
+        For example, use ``lambda frames: frames.max(axis=(1, 2))`` for peaks.
 
         For 30GB RAM and Heimdallr/Baldr crop sizes this is needed for processing
         longer than 1hr at 1000Hz (otherwise you can fit the images).
@@ -347,14 +365,15 @@ class DataBundler:
 
         This performs two passes:
         1) Scan relevant files, validate headers, and build an overlap plan.
-        2) Re-read planned slices, apply ``fn(img)`` to each frame, store only outputs.
+        2) Read the planned slices and store the callback outputs.
 
         Returns
         -------
         times_used : list[datetime.datetime]
             Start times of cubes that contributed processed outputs.
         frame_times : np.ndarray
-            Per-frame timestamps as ``datetime64[us]`` aligned 1:1 with results.
+            UTC timestamps aligned with results (nanoseconds for completed cubes,
+            microseconds for start timestamps).
         results : np.ndarray
             Concatenated function outputs. Shape is ``(n_frames, ...)``.
         """
@@ -364,36 +383,44 @@ class DataBundler:
         end_time = self._coerce_utc_naive(end_time)
 
         overlap_plan, settings_by_file = self._build_overlap_plan(
-            crop, start_time, end_time
+            crop, start_time, end_time, timestamp=timestamp
         )
         if not overlap_plan:
             raise ValueError("No files found in requested range.")
 
         self._warn_if_camera_settings_changed(settings_by_file)
-        overlap_plan.sort(key=lambda x: x[0])
 
         # Pass 2: apply fn per frame and keep only computed outputs.
         times_used = []
         frame_times_chunks = []
         results_chunks = []
 
-        for file_time, file, start_idx, end_idx, fps in tqdm.tqdm(
+        for cube in tqdm.tqdm(
             overlap_plan, desc="Processing frames"
         ):
             try:
-                cube = self._planned_cube(file_time, file, start_idx, end_idx)
+                file_time = cube.cube_start.astype("datetime64[us]").item()
                 outputs = []
-                for _, frames in read_cube_batches(cube):
-                    outputs.extend(np.asarray(fn(frame)) for frame in frames)
-                out_chunk = np.stack(outputs)
-                frame_times_chunk = self._frame_times_for_slice(
-                    file_time, start_idx, end_idx, fps
+                for _, frames in read_cube_batches(cube, batch_size=batch_size):
+                    if vectorized:
+                        values = np.asarray(fn(frames))
+                        if values.ndim == 0 or values.shape[0] != len(frames):
+                            raise ValueError("Vectorized fn must return one result per frame")
+                        outputs.append(values)
+                    else:
+                        outputs.extend(np.asarray(fn(frame)) for frame in frames)
+                out_chunk = np.concatenate(outputs) if vectorized else np.stack(outputs)
+                frame_times_chunk = (
+                    cube.times() if timestamp == "completed" else
+                    self._frame_times_for_slice(file_time, cube.first, cube.stop, cube.fps)
                 )
                 times_used.append(file_time)
                 frame_times_chunks.append(frame_times_chunk)
                 results_chunks.append(out_chunk)
             except Exception as e:
-                print(f"Error applying function to {file}: {e}")
+                if vectorized:
+                    raise
+                print(f"Error applying function to {cube.path}: {e}")
 
         if not results_chunks:
             raise ValueError("No frame results produced in requested range.")
